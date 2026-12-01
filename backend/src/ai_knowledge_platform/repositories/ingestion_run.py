@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from ai_knowledge_platform.models.document import Document, DocumentStatus
@@ -116,9 +116,9 @@ class IngestionRunRepository:
         """
         Atomically claim the oldest eligible ingestion run.
 
-        A run is eligible when it is queued or when its previous worker
-        lease has expired. Reclaiming an expired run assigns a new token,
-        fencing off the previous worker.
+        A run is eligible when it is queued or its previous worker
+        lease has expired. Reclaiming an expired run assigns a new
+        fencing token.
         """
 
         normalized_worker_id = worker_id.strip()
@@ -132,14 +132,18 @@ class IngestionRunRepository:
         if lease_duration.total_seconds() <= 0:
             raise ValueError("lease_duration must be positive.")
 
-        now = self._database_now()
+        # Use database time to identify eligible candidates.
+        candidate_time = self._database_now()
 
         eligible_run = or_(
-            IngestionRun.status == IngestionRunStatus.QUEUED,
+            and_(
+                IngestionRun.status == IngestionRunStatus.QUEUED,
+                IngestionRun.available_at <= candidate_time,
+            ),
             and_(
                 IngestionRun.status == IngestionRunStatus.RUNNING,
                 IngestionRun.lease_expires_at.is_not(None),
-                IngestionRun.lease_expires_at <= now,
+                IngestionRun.lease_expires_at <= candidate_time,
             ),
         )
 
@@ -156,7 +160,24 @@ class IngestionRunRepository:
         if run is None:
             return None
 
-        # Generate a fresh fencing token for every claim.
+        # Read the clock again after acquiring the row lock.
+        now = self._database_now()
+
+        # Revalidate eligibility using the post-lock timestamp.
+        is_queued_and_available = (
+            run.status == IngestionRunStatus.QUEUED and run.available_at <= now
+        )
+
+        is_running_and_expired = (
+            run.status == IngestionRunStatus.RUNNING
+            and run.lease_expires_at is not None
+            and run.lease_expires_at <= now
+        )
+
+        if not (is_queued_and_available or is_running_and_expired):
+            return None
+
+        # Assign a fresh fencing token for every claim.
         run.status = IngestionRunStatus.RUNNING
         run.lease_token = uuid4()
         run.lease_expires_at = now + lease_duration
@@ -166,8 +187,7 @@ class IngestionRunRepository:
         if run.started_at is None:
             run.started_at = now
 
-        # Keep the document summary synchronized only when this is
-        # its active ingestion run.
+        # Synchronize only the document associated with its active run.
         document = self.db.scalar(
             select(Document)
             .where(
@@ -191,37 +211,38 @@ class IngestionRunRepository:
         lease_token: UUID,
         lease_duration: timedelta,
     ) -> bool:
-        """
-        Extend a valid worker lease.
-
-        An expired lease cannot be renewed, even if no other worker has
-        reclaimed the run yet.
-        """
+        """Extend a valid worker lease."""
 
         if lease_duration.total_seconds() <= 0:
             raise ValueError("lease_duration must be positive.")
 
-        now = self._database_now()
-
-        statement = (
-            update(IngestionRun)
-            .where(
-                IngestionRun.id == run_id,
-                IngestionRun.status == IngestionRunStatus.RUNNING,
-                IngestionRun.lease_token == lease_token,
-                IngestionRun.lease_expires_at > now,
-            )
-            .values(
-                lease_expires_at=now + lease_duration,
-                heartbeat_at=now,
-            )
-            .returning(IngestionRun.id)
+        # Acquire the run lock before reading the database clock.
+        run = self.db.scalar(
+            select(IngestionRun).where(IngestionRun.id == run_id).with_for_update()
         )
 
-        renewed_run_id = self.db.scalar(statement)
+        if run is None:
+            return False
+
+        # Read database time after acquiring the lock.
+        now = self._database_now()
+
+        # Validate current worker ownership and lease validity.
+        if (
+            run.status != IngestionRunStatus.RUNNING
+            or run.lease_token != lease_token
+            or run.lease_expires_at is None
+            or run.lease_expires_at <= now
+        ):
+            return False
+
+        # Extend the lease.
+        run.lease_expires_at = now + lease_duration
+        run.heartbeat_at = now
+
         self.db.flush()
 
-        return renewed_run_id is not None
+        return True
 
     def complete_run(
         self,
@@ -231,18 +252,14 @@ class IngestionRunRepository:
         status: IngestionRunStatus,
     ) -> bool:
         """
-        Complete a run if the worker still owns a valid lease.
+        Complete an ingestion run after every mandatory stage succeeds.
 
-        SUCCEEDED requires all stages to be terminal and none to have failed.
-        PARTIAL permits failed or skipped stages but requires no pending or
-        running stages.
+        PARTIAL completion is intentionally unsupported until an explicit
+        degraded-ingestion policy is implemented.
         """
 
-        if status not in {
-            IngestionRunStatus.SUCCEEDED,
-            IngestionRunStatus.PARTIAL,
-        }:
-            raise ValueError("Run completion status must be SUCCEEDED or PARTIAL.")
+        if status != IngestionRunStatus.SUCCEEDED:
+            raise ValueError("Only SUCCEEDED completion is currently supported.")
 
         run = self._get_owned_run(
             run_id=run_id,
@@ -252,40 +269,37 @@ class IngestionRunRepository:
         if run is None:
             return False
 
-        unfinished_count = self.db.scalar(
+        # Count all stage executions.
+        total_count = self.db.scalar(
+            select(func.count())
+            .select_from(IngestionStageRun)
+            .where(IngestionStageRun.ingestion_run_id == run_id)
+        )
+
+        # Count successfully completed stages.
+        succeeded_count = self.db.scalar(
             select(func.count())
             .select_from(IngestionStageRun)
             .where(
                 IngestionStageRun.ingestion_run_id == run_id,
-                IngestionStageRun.status.in_(
-                    {
-                        IngestionStageStatus.PENDING,
-                        IngestionStageStatus.RUNNING,
-                    }
-                ),
+                IngestionStageRun.status == IngestionStageStatus.SUCCEEDED,
             )
         )
 
-        if unfinished_count:
+        required_stage_count = len(IngestionStage)
+
+        if (
+            total_count != required_stage_count
+            or succeeded_count != required_stage_count
+        ):
             raise ValueError(
-                "Cannot complete an ingestion run while stages remain unfinished."
+                "Cannot complete an ingestion run until all mandatory "
+                "stages have succeeded."
             )
-
-        failed_count = self.db.scalar(
-            select(func.count())
-            .select_from(IngestionStageRun)
-            .where(
-                IngestionStageRun.ingestion_run_id == run_id,
-                IngestionStageRun.status == IngestionStageStatus.FAILED,
-            )
-        )
-
-        if status == IngestionRunStatus.SUCCEEDED and failed_count:
-            raise ValueError("A run with failed stages cannot be marked SUCCEEDED.")
 
         now = self._database_now()
 
-        run.status = status
+        run.status = IngestionRunStatus.SUCCEEDED
         run.completed_at = now
         run.lease_token = None
         run.lease_expires_at = None
@@ -335,6 +349,62 @@ class IngestionRunRepository:
 
         return True
 
+    def defer_run(
+        self,
+        *,
+        run_id: UUID,
+        lease_token: UUID,
+        available_at: datetime,
+    ) -> bool:
+        """
+        Release a valid worker lease and reschedule the ingestion run.
+
+        Only the worker holding the current, unexpired fencing token
+        can defer a running ingestion run.
+        """
+
+        if available_at.tzinfo is None or available_at.utcoffset() is None:
+            raise ValueError("available_at must be timezone-aware.")
+
+        # Acquire the run lock before reading the database clock.
+        run = self.db.scalar(
+            select(IngestionRun).where(IngestionRun.id == run_id).with_for_update()
+        )
+
+        if run is None:
+            return False
+
+        # Read the clock after acquiring the lock to avoid using a
+        # stale timestamp if this transaction waited for another worker.
+        now = self._database_now()
+
+        # Validate current worker ownership and lease validity.
+        if (
+            run.status != IngestionRunStatus.RUNNING
+            or run.lease_token != lease_token
+            or run.lease_expires_at is None
+            or run.lease_expires_at <= now
+        ):
+            return False
+
+        # Release worker ownership and schedule the next attempt.
+        run.status = IngestionRunStatus.QUEUED
+        run.available_at = available_at
+        run.lease_token = None
+        run.lease_expires_at = None
+        run.heartbeat_at = None
+        run.worker_id = None
+
+        # Synchronize the document only if this is its active run.
+        self._synchronize_document_status(
+            run=run,
+            status=DocumentStatus.PENDING,
+        )
+
+        self.db.flush()
+
+        return True
+
     def _get_owned_run(
         self,
         *,
@@ -343,20 +413,25 @@ class IngestionRunRepository:
     ) -> IngestionRun | None:
         """Lock and retrieve a run only when the lease is still valid."""
 
-        now = self._database_now()
-
-        statement = (
-            select(IngestionRun)
-            .where(
-                IngestionRun.id == run_id,
-                IngestionRun.status == IngestionRunStatus.RUNNING,
-                IngestionRun.lease_token == lease_token,
-                IngestionRun.lease_expires_at > now,
-            )
-            .with_for_update()
+        run = self.db.scalar(
+            select(IngestionRun).where(IngestionRun.id == run_id).with_for_update()
         )
 
-        return self.db.scalar(statement)
+        if run is None:
+            return None
+
+        # Read database time only after acquiring the row lock.
+        now = self._database_now()
+
+        if (
+            run.status != IngestionRunStatus.RUNNING
+            or run.lease_token != lease_token
+            or run.lease_expires_at is None
+            or run.lease_expires_at <= now
+        ):
+            return None
+
+        return run
 
     def _synchronize_document_status(
         self,

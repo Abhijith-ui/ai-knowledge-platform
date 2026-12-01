@@ -42,6 +42,7 @@ class Document(Base):
             ondelete="NO ACTION",
             deferrable=True,
             initially="DEFERRED",
+            use_alter=True,
         ),
     )
 

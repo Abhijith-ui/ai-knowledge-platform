@@ -1,6 +1,7 @@
 import sys
 from logging.config import fileConfig
 from pathlib import Path
+from typing import Any
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
@@ -29,6 +30,38 @@ if config.config_file_name is not None:
 # Importing models registers their tables in Base.metadata.
 target_metadata = Base.metadata
 
+# These legacy columns remain in PostgreSQL for backward compatibility.
+# Exclude them from autogenerate comparisons until the legacy architecture
+# is fully retired and an explicit removal migration is prepared.
+_LEGACY_DOCUMENT_COLUMNS = {
+    "processed_at",
+    "next_attempt_at",
+    "processing_attempts",
+    "processing_started_at",
+    "last_processing_error",
+    "processing_token",
+}
+
+
+def include_object(
+    obj: Any,
+    name: str | None,
+    type_: str,
+    reflected: bool,
+    compare_to: Any,
+) -> bool:
+    """Exclude intentionally retained legacy document columns."""
+
+    if (
+        type_ == "column"
+        and reflected
+        and obj.table.name == "documents"
+        and name in _LEGACY_DOCUMENT_COLUMNS
+    ):
+        return False
+
+    return True
+
 
 def run_migrations_offline() -> None:
     """Run migrations without creating a database engine."""
@@ -40,6 +73,7 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        include_object=include_object,
     )
 
     with context.begin_transaction():
@@ -56,6 +90,7 @@ def run_migrations_online() -> None:
         context.configure(
             connection=supplied_connection,
             target_metadata=target_metadata,
+            include_object=include_object,
         )
 
         with context.begin_transaction():
@@ -74,6 +109,7 @@ def run_migrations_online() -> None:
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
+            include_object=include_object,
         )
 
         with context.begin_transaction():

@@ -200,13 +200,15 @@ class IngestionStageRunRepository:
         Mark a running stage as failed.
 
         A retry timestamp makes the failure eligible for a future retry.
-        None represents a terminal failure.
+        None represents a permanent failure.
         """
 
         if not error_message.strip():
             raise ValueError("error_message must not be empty.")
 
-        if next_retry_at is not None and next_retry_at.tzinfo is None:
+        if next_retry_at is not None and (
+            next_retry_at.tzinfo is None or next_retry_at.utcoffset() is None
+        ):
             raise ValueError("next_retry_at must be timezone-aware.")
 
         owned = self._get_owned_run(
@@ -283,16 +285,19 @@ class IngestionStageRunRepository:
         ingestion_run_id: UUID,
         lease_token: UUID,
         stage: IngestionStage,
-        next_retry_at: datetime | None = None,
+        next_retry_at: datetime | None,
     ) -> bool:
         """
         Recover a stage left running by a worker that lost its lease.
 
-        The new worker must own the current valid run lease. Recovery does
-        not increment attempt_count because it does not execute the stage.
+        A retry timestamp schedules another attempt. None represents
+        an exhausted retry budget. Recovery does not increment
+        attempt_count.
         """
 
-        if next_retry_at is not None and next_retry_at.tzinfo is None:
+        if next_retry_at is not None and (
+            next_retry_at.tzinfo is None or next_retry_at.utcoffset() is None
+        ):
             raise ValueError("next_retry_at must be timezone-aware.")
 
         owned = self._get_owned_run(

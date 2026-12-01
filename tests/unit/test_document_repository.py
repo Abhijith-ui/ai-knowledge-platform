@@ -61,6 +61,25 @@ def test_get_document_for_owner(db: Session) -> None:
     assert result.id == document.id
 
 
+def test_get_document_by_id(db: Session) -> None:
+    user = create_user(db, "owner@example.com")
+    document = create_document(db, user.id)
+
+    result = DocumentRepository(db).get_by_id(document.id)
+
+    assert result is not None
+    assert result.id == document.id
+    assert result.storage_key == document.storage_key
+
+
+def test_get_document_by_id_returns_none_when_not_found(
+    db: Session,
+) -> None:
+    result = DocumentRepository(db).get_by_id(uuid4())
+
+    assert result is None
+
+
 def test_cannot_get_another_users_document(db: Session) -> None:
     owner = create_user(db, "owner@example.com")
     another_user = create_user(db, "another@example.com")

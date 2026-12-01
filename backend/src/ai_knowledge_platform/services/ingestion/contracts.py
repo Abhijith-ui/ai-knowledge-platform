@@ -12,3 +12,18 @@ class StageExecutor(Protocol[OutputT_co]):
     def execute(self, context: StageContext) -> StageResult[OutputT_co]:
         """Execute stage-specific processing and return its result."""
         ...
+
+
+OutputT_contra = TypeVar("OutputT_contra", contravariant=True)
+
+
+class StagePersistenceHandler(Protocol[OutputT_contra]):
+    """Define the interface for transactional stage-output persistence."""
+
+    def persist(
+        self,
+        context: StageContext,
+        result: StageResult[OutputT_contra],
+    ) -> None:
+        """Persist stage output and complete the stage atomically."""
+        ...

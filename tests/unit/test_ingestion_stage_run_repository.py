@@ -2,8 +2,6 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy.orm import Session
-
 from ai_knowledge_platform.models.document import Document
 from ai_knowledge_platform.models.ingestion_run import (
     IngestionRun,
@@ -21,6 +19,7 @@ from ai_knowledge_platform.repositories.ingestion_stage_run import (
     IngestionStageRunRepository,
 )
 from ai_knowledge_platform.repositories.user import UserRepository
+from sqlalchemy.orm import Session
 
 
 def create_document(db: Session) -> Document:
@@ -502,7 +501,84 @@ def test_recover_interrupted_stage_preserves_attempt_count(
     assert stage_run.attempt_count == 1
     assert stage_run.completed_at is not None
     assert stage_run.next_retry_at is not None
+    assert stage_run.last_error is not None
     assert "interrupted" in stage_run.last_error.lower()
+
+
+def test_recover_interrupted_stage_after_retry_exhaustion(
+    db: Session,
+) -> None:
+    run, old_lease_token = create_claimed_run(db)
+    repository = IngestionStageRunRepository(db)
+
+    # Complete three failed attempts, with each retry becoming eligible.
+    for attempt in range(3):
+        started = repository.start_stage(
+            ingestion_run_id=run.id,
+            lease_token=old_lease_token,
+            stage=IngestionStage.EXTRACTION,
+        )
+        assert started is True
+
+        if attempt < 2:
+            failed = repository.fail_stage(
+                ingestion_run_id=run.id,
+                lease_token=old_lease_token,
+                stage=IngestionStage.EXTRACTION,
+                error_message="Temporary extraction failure.",
+                next_retry_at=datetime.now(UTC) - timedelta(seconds=5),
+            )
+            assert failed is True
+
+    stage_run = get_stage(
+        db,
+        run.id,
+        IngestionStage.EXTRACTION,
+    )
+    assert stage_run.attempt_count == 3
+    assert stage_run.status == IngestionStageStatus.RUNNING
+
+    # Simulate the third attempt's worker losing its lease.
+    run.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+    db.flush()
+
+    new_claim = IngestionRunRepository(db).claim_next_run(
+        worker_id="replacement-worker",
+        lease_duration=timedelta(minutes=5),
+    )
+
+    assert new_claim is not None
+    assert new_claim.lease_token is not None
+
+    # No retry timestamp means the retry budget is exhausted.
+    recovered = repository.recover_interrupted_stage(
+        ingestion_run_id=run.id,
+        lease_token=new_claim.lease_token,
+        stage=IngestionStage.EXTRACTION,
+        next_retry_at=None,
+    )
+
+    stage_run = get_stage(
+        db,
+        run.id,
+        IngestionStage.EXTRACTION,
+    )
+
+    assert recovered is True
+    assert stage_run.status == IngestionStageStatus.FAILED
+    assert stage_run.attempt_count == 3
+    assert stage_run.completed_at is not None
+    assert stage_run.next_retry_at is None
+    assert stage_run.last_error is not None
+
+    # A terminally failed stage must not start another attempt.
+    started = repository.start_stage(
+        ingestion_run_id=run.id,
+        lease_token=new_claim.lease_token,
+        stage=IngestionStage.EXTRACTION,
+    )
+
+    assert started is False
 
 
 def test_old_worker_cannot_recover_stage_after_reclaim(
@@ -531,6 +607,7 @@ def test_old_worker_cannot_recover_stage_after_reclaim(
         ingestion_run_id=run.id,
         lease_token=old_lease_token,
         stage=IngestionStage.EXTRACTION,
+        next_retry_at=datetime.now(UTC) + timedelta(seconds=10),
     )
 
     assert recovered is False

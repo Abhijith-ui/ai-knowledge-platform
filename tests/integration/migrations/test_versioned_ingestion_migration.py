@@ -10,8 +10,13 @@ from sqlalchemy.engine import Connection
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 ALEMBIC_CONFIG_PATH = PROJECT_ROOT / "backend" / "alembic.ini"
 
+# Historical migration baseline used by the migration fixture.
 CURRENT_REVISION = "400442b8b4c3"
 PREVIOUS_REVISION = "230b4a4d1e68"
+
+# Latest migration in the current migration chain.
+LATEST_REVISION = "0fdb2edae4d6"
+
 MIGRATION_MARKER = "400442b8b4c3"
 
 DOCUMENT_ID = "22222222-2222-4222-8222-222222222222"
@@ -69,7 +74,7 @@ def test_alembic_connection_injection(
         text("SELECT version_num FROM alembic_version")
     ).scalar_one()
 
-    assert revision_after == CURRENT_REVISION
+    assert revision_after == LATEST_REVISION
 
 
 def test_downgrade_rejects_modified_historical_run(

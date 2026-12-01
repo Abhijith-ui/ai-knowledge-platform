@@ -27,6 +27,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -158,6 +159,11 @@ class IngestionRun(Base):
     vector_collection: Mapped[str | None] = mapped_column(
         String(255),
         nullable=True,
+    )
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("clock_timestamp()"),
     )
 
     # Worker ownership and lease management.

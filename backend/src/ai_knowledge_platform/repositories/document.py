@@ -37,6 +37,11 @@ class DocumentRepository:
         self.db.flush()
         return document
 
+    def get_by_id(self, document_id: UUID) -> Document | None:
+        """Retrieve a document by ID for internal processing."""
+        statement = select(Document).where(Document.id == document_id)
+        return self.db.scalar(statement)
+
     def get_by_id_for_owner(
         self,
         document_id: UUID,
