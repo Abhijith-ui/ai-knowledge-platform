@@ -1,3 +1,4 @@
+
 """Database operations for versioned document ingestion runs."""
 
 from datetime import datetime, timedelta
@@ -49,6 +50,7 @@ class IngestionRunRepository:
         *,
         document_id: UUID,
         trigger_type: str = "upload",
+        pipeline_version: str = "v1",
         config_snapshot: dict | None = None,
     ) -> IngestionRun:
         """Create an ingestion run and initialize all ingestion stages."""
@@ -61,6 +63,12 @@ class IngestionRunRepository:
 
         if trigger_type in _RESERVED_TRIGGER_TYPES:
             raise ValueError(f"trigger_type '{trigger_type}' is reserved.")
+
+        if not pipeline_version.strip():
+            raise ValueError("pipeline_version must not be empty.")
+
+        if len(pipeline_version) > 64:
+            raise ValueError("pipeline_version must not exceed 64 characters.")
 
         if config_snapshot is not None:
             if _RESERVED_CONFIG_KEYS.intersection(config_snapshot):
@@ -87,6 +95,7 @@ class IngestionRunRepository:
             run_number=(latest_run_number or 0) + 1,
             status=IngestionRunStatus.QUEUED,
             trigger_type=trigger_type,
+            pipeline_version=pipeline_version,
             config_snapshot=dict(config_snapshot or {}),
         )
 

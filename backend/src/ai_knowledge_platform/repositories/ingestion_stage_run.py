@@ -39,6 +39,45 @@ class IngestionStageRunRepository:
             )
         )
 
+    def get_owned_stage_for_update(
+        self,
+        *,
+        ingestion_run_id: UUID,
+        lease_token: UUID,
+        stage: IngestionStage,
+    ) -> tuple[IngestionStageRun, datetime] | None:
+        """
+        Retrieve and lock a stage after validating current run ownership.
+
+        The parent run is locked before the stage to preserve the
+        repository's consistent locking order.
+
+        Returns the locked stage and database timestamp, or None
+        when the caller does not own a valid lease.
+        """
+
+        owned = self._get_owned_run(
+            ingestion_run_id=ingestion_run_id,
+            lease_token=lease_token,
+        )
+
+        if owned is None:
+            return None
+
+        _, now = owned
+
+        stage_run = self._get_locked_stage(
+            ingestion_run_id=ingestion_run_id,
+            stage=stage,
+        )
+
+        if stage_run is None:
+            raise RuntimeError(
+                f"Stage record not found: {stage.value}"
+            )
+
+        return stage_run, now
+
     def _get_owned_run(
         self,
         *,

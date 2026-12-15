@@ -3,20 +3,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-if TYPE_CHECKING:
-    from ai_knowledge_platform.models.document import Document
-    from ai_knowledge_platform.models.document_chunk import DocumentChunk
-    from ai_knowledge_platform.models.document_content import DocumentContent
-    from ai_knowledge_platform.models.ingestion_stage_run import IngestionStageRun
-
-if TYPE_CHECKING:
-    from ai_knowledge_platform.models.document import Document
-    from ai_knowledge_platform.models.document_content import DocumentContent
-    from ai_knowledge_platform.models.ingestion_stage_run import IngestionStageRun
-
-if TYPE_CHECKING:
-    from ai_knowledge_platform.models.document_chunk import DocumentChunk
-
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
@@ -33,6 +19,13 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ai_knowledge_platform.db.base import Base
+
+if TYPE_CHECKING:
+    from ai_knowledge_platform.models.document import Document
+    from ai_knowledge_platform.models.document_chunk import DocumentChunk
+    from ai_knowledge_platform.models.document_content import DocumentContent
+    from ai_knowledge_platform.models.document_structure import DocumentStructure
+    from ai_knowledge_platform.models.ingestion_stage_run import IngestionStageRun
 
 
 class IngestionRunStatus(str, enum.Enum):
@@ -160,6 +153,7 @@ class IngestionRun(Base):
         String(255),
         nullable=True,
     )
+
     available_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -210,6 +204,7 @@ class IngestionRun(Base):
         onupdate=lambda: datetime.now(UTC),
     )
 
+    # Relationships.
     document: Mapped["Document"] = relationship(
         back_populates="ingestion_runs",
         foreign_keys=[document_id],
@@ -221,6 +216,13 @@ class IngestionRun(Base):
         uselist=False,
     )
 
+    structure: Mapped["DocumentStructure | None"] = relationship(
+        back_populates="ingestion_run",
+        cascade="all, delete-orphan",
+        uselist=False,
+        passive_deletes=True,
+    )
+
     stage_runs: Mapped[list["IngestionStageRun"]] = relationship(
         back_populates="ingestion_run",
         cascade="all, delete-orphan",
@@ -230,4 +232,11 @@ class IngestionRun(Base):
         back_populates="ingestion_run",
         cascade="all, delete-orphan",
         passive_deletes=True,
+    )
+
+    pipeline_version: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="v1",
+        server_default="v1",
     )

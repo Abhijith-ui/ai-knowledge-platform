@@ -596,3 +596,51 @@ def test_complete_run_rejects_expired_lease(
     assert result is False
     assert run.status == IngestionRunStatus.RUNNING
     assert run.lease_token == lease_token
+
+
+
+def test_create_run_uses_default_pipeline_version(db: Session) -> None:
+    """New ingestion runs use pipeline version v1 by default."""
+    document = create_document(db)
+
+    run = IngestionRunRepository(db).create_run(
+        document_id=document.id,
+    )
+
+    assert run.pipeline_version == "v1"
+
+
+def test_create_run_stores_custom_pipeline_version(db: Session) -> None:
+    """A custom pipeline version is persisted on the ingestion run."""
+    document = create_document(db)
+
+    run = IngestionRunRepository(db).create_run(
+        document_id=document.id,
+        pipeline_version="v2",
+    )
+
+    assert run.pipeline_version == "v2"
+
+
+def test_create_run_rejects_empty_pipeline_version(db: Session) -> None:
+    """Pipeline version cannot be empty or whitespace."""
+    document = create_document(db)
+
+    with pytest.raises(ValueError, match="pipeline_version must not be empty"):
+        IngestionRunRepository(db).create_run(
+            document_id=document.id,
+            pipeline_version="   ",
+        )
+
+
+def test_create_run_rejects_oversized_pipeline_version(
+    db: Session,
+) -> None:
+    """Pipeline version cannot exceed 64 characters."""
+    document = create_document(db)
+
+    with pytest.raises(ValueError, match="pipeline_version must not exceed 64"):
+        IngestionRunRepository(db).create_run(
+            document_id=document.id,
+            pipeline_version="v" * 65,
+        )
