@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -442,10 +443,114 @@ def test_defer_run_does_not_modify_state_on_invalid_lease(
     assert document.status == DocumentStatus.PROCESSING
 
 
+def test_complete_run_rejects_empty_required_stages(
+    db: Session,
+) -> None:
+    """A pipeline must require at least one stage."""
+    _, run, lease_token = claim_run_for_completion(db)
+    repository = IngestionRunRepository(db)
+
+    with pytest.raises(ValueError, match="required_stages must not be empty"):
+        repository.complete_run(
+            run_id=run.id,
+            lease_token=lease_token,
+            status=IngestionRunStatus.SUCCEEDED,
+            required_stages=(),
+        )
+
+    assert run.status == IngestionRunStatus.RUNNING
+    assert run.lease_token == lease_token
+
+
+def test_complete_run_rejects_duplicate_required_stages(
+    db: Session,
+) -> None:
+    """A pipeline cannot declare the same required stage twice."""
+    _, run, lease_token = claim_run_for_completion(db)
+    repository = IngestionRunRepository(db)
+
+    required_stages = (
+        IngestionStage.EXTRACTION,
+        IngestionStage.EXTRACTION,
+    )
+
+    with pytest.raises(ValueError, match="must not contain duplicates"):
+        repository.complete_run(
+            run_id=run.id,
+            lease_token=lease_token,
+            status=IngestionRunStatus.SUCCEEDED,
+            required_stages=required_stages,
+        )
+
+    assert run.status == IngestionRunStatus.RUNNING
+    assert run.lease_token == lease_token
+
+
+def test_complete_run_rejects_invalid_required_stage(
+    db: Session,
+) -> None:
+    """A pipeline must use valid IngestionStage enum values."""
+    _, run, lease_token = claim_run_for_completion(db)
+    repository = IngestionRunRepository(db)
+
+    invalid_stages = (cast(IngestionStage, "invalid_stage"),)
+
+    with pytest.raises(
+        ValueError,
+        match="must contain valid IngestionStage values",
+    ):
+        repository.complete_run(
+            run_id=run.id,
+            lease_token=lease_token,
+            status=IngestionRunStatus.SUCCEEDED,
+            required_stages=invalid_stages,
+        )
+
+    assert run.status == IngestionRunStatus.RUNNING
+    assert run.lease_token == lease_token
+
+
+def test_complete_run_succeeds_with_required_stage_subset(
+    db: Session,
+) -> None:
+    """A run completes when its pipeline-required stages have succeeded."""
+    document, run, lease_token = claim_run_for_completion(db)
+    repository = IngestionRunRepository(db)
+
+    required_stages = (
+        IngestionStage.EXTRACTION,
+        IngestionStage.STRUCTURE_ANALYSIS,
+    )
+
+    for stage_run in run.stage_runs:
+        if stage_run.stage in required_stages:
+            stage_run.status = IngestionStageStatus.SUCCEEDED
+
+    db.flush()
+
+    result = repository.complete_run(
+        run_id=run.id,
+        lease_token=lease_token,
+        status=IngestionRunStatus.SUCCEEDED,
+        required_stages=required_stages,
+    )
+
+    assert result is True
+    assert run.status == IngestionRunStatus.SUCCEEDED
+    assert run.completed_at is not None
+    assert document.status == DocumentStatus.READY
+
+    for stage_run in run.stage_runs:
+        if stage_run.stage in required_stages:
+            assert stage_run.status == IngestionStageStatus.SUCCEEDED
+        else:
+            assert stage_run.status == IngestionStageStatus.PENDING
+
+
 def test_complete_run_succeeds_when_all_stages_succeed(
     db: Session,
 ) -> None:
-    """A run completes only after every mandatory stage succeeds."""
+    """A run completes only after every required stage succeeds."""
     document, run, lease_token = claim_run_for_completion(db)
     repository = IngestionRunRepository(db)
 
@@ -458,6 +563,7 @@ def test_complete_run_succeeds_when_all_stages_succeed(
         run_id=run.id,
         lease_token=lease_token,
         status=IngestionRunStatus.SUCCEEDED,
+        required_stages=tuple(IngestionStage),
     )
 
     assert result is True
@@ -492,11 +598,12 @@ def test_complete_run_rejects_unsuccessful_stages(
     run.stage_runs[0].status = invalid_status
     db.flush()
 
-    with pytest.raises(ValueError, match="all mandatory stages"):
+    with pytest.raises(ValueError, match="all required stages"):
         repository.complete_run(
             run_id=run.id,
             lease_token=lease_token,
             status=IngestionRunStatus.SUCCEEDED,
+            required_stages=tuple(IngestionStage),
         )
 
     assert run.status == IngestionRunStatus.RUNNING
@@ -507,7 +614,7 @@ def test_complete_run_rejects_unsuccessful_stages(
 def test_complete_run_rejects_missing_stage_record(
     db: Session,
 ) -> None:
-    """A run cannot complete if a mandatory stage record is missing."""
+    """A run cannot complete if a required stage record is missing."""
     _, run, lease_token = claim_run_for_completion(db)
     repository = IngestionRunRepository(db)
 
@@ -517,11 +624,12 @@ def test_complete_run_rejects_missing_stage_record(
     db.delete(run.stage_runs[-1])
     db.flush()
 
-    with pytest.raises(ValueError, match="all mandatory stages"):
+    with pytest.raises(ValueError, match="all required stages"):
         repository.complete_run(
             run_id=run.id,
             lease_token=lease_token,
             status=IngestionRunStatus.SUCCEEDED,
+            required_stages=tuple(IngestionStage),
         )
 
     assert run.status == IngestionRunStatus.RUNNING
@@ -540,6 +648,7 @@ def test_complete_run_rejects_partial_status(
             run_id=run.id,
             lease_token=lease_token,
             status=IngestionRunStatus.PARTIAL,
+            required_stages=tuple(IngestionStage),
         )
 
     assert run.status == IngestionRunStatus.RUNNING
@@ -562,6 +671,7 @@ def test_complete_run_rejects_invalid_lease_token(
         run_id=run.id,
         lease_token=uuid4(),
         status=IngestionRunStatus.SUCCEEDED,
+        required_stages=tuple(IngestionStage),
     )
 
     assert result is False
@@ -591,12 +701,12 @@ def test_complete_run_rejects_expired_lease(
         run_id=run.id,
         lease_token=lease_token,
         status=IngestionRunStatus.SUCCEEDED,
+        required_stages=tuple(IngestionStage),
     )
 
     assert result is False
     assert run.status == IngestionRunStatus.RUNNING
     assert run.lease_token == lease_token
-
 
 
 def test_create_run_uses_default_pipeline_version(db: Session) -> None:

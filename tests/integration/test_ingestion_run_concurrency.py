@@ -5,6 +5,7 @@ from ai_knowledge_platform.models.document import Document
 from ai_knowledge_platform.models.ingestion_run import (
     IngestionRun,
     IngestionRunStatus,
+    IngestionStage,
 )
 from ai_knowledge_platform.repositories.document import DocumentRepository
 from ai_knowledge_platform.repositories.ingestion_run import (
@@ -209,6 +210,7 @@ def test_stale_worker_cannot_complete_or_fail_reclaimed_run(
         run_id=run.id,
         lease_token=old_token,
         status=IngestionRunStatus.SUCCEEDED,
+        required_stages=tuple(IngestionStage),
     )
 
     stale_failure = repository.fail_run(

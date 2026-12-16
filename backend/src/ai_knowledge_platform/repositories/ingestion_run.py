@@ -1,6 +1,6 @@
 
 """Database operations for versioned document ingestion runs."""
-
+from collections.abc import Collection
 from datetime import datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4
@@ -253,15 +253,17 @@ class IngestionRunRepository:
 
         return True
 
+
     def complete_run(
         self,
         *,
         run_id: UUID,
         lease_token: UUID,
         status: IngestionRunStatus,
+        required_stages: Collection[IngestionStage],
     ) -> bool:
         """
-        Complete an ingestion run after every mandatory stage succeeds.
+        Complete an ingestion run after every required stage succeeds.
 
         PARTIAL completion is intentionally unsupported until an explicit
         degraded-ingestion policy is implemented.
@@ -269,6 +271,19 @@ class IngestionRunRepository:
 
         if status != IngestionRunStatus.SUCCEEDED:
             raise ValueError("Only SUCCEEDED completion is currently supported.")
+
+        required_stages = tuple(required_stages)
+
+        if not required_stages:
+            raise ValueError("required_stages must not be empty.")
+
+        if any(not isinstance(stage, IngestionStage) for stage in required_stages):
+            raise ValueError(
+                "required_stages must contain valid IngestionStage values."
+            )
+
+        if len(set(required_stages)) != len(required_stages):
+            raise ValueError("required_stages must not contain duplicates.")
 
         run = self._get_owned_run(
             run_id=run_id,
@@ -278,31 +293,35 @@ class IngestionRunRepository:
         if run is None:
             return False
 
-        # Count all stage executions.
+        # Count stage records belonging to this pipeline.
         total_count = self.db.scalar(
             select(func.count())
             .select_from(IngestionStageRun)
-            .where(IngestionStageRun.ingestion_run_id == run_id)
+            .where(
+                IngestionStageRun.ingestion_run_id == run_id,
+                IngestionStageRun.stage.in_(required_stages),
+            )
         )
 
-        # Count successfully completed stages.
+        # Count successfully completed required stages.
         succeeded_count = self.db.scalar(
             select(func.count())
             .select_from(IngestionStageRun)
             .where(
                 IngestionStageRun.ingestion_run_id == run_id,
+                IngestionStageRun.stage.in_(required_stages),
                 IngestionStageRun.status == IngestionStageStatus.SUCCEEDED,
             )
         )
 
-        required_stage_count = len(IngestionStage)
+        required_stage_count = len(required_stages)
 
         if (
             total_count != required_stage_count
             or succeeded_count != required_stage_count
         ):
             raise ValueError(
-                "Cannot complete an ingestion run until all mandatory "
+                "Cannot complete an ingestion run until all required "
                 "stages have succeeded."
             )
 
@@ -323,6 +342,7 @@ class IngestionRunRepository:
         self.db.flush()
 
         return True
+
 
     def fail_run(
         self,
