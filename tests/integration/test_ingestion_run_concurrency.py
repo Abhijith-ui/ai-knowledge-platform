@@ -1,17 +1,19 @@
 from datetime import timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from ai_knowledge_platform.models.document import Document
 from ai_knowledge_platform.models.ingestion_run import (
     IngestionRun,
     IngestionRunStatus,
-    IngestionStage,
 )
 from ai_knowledge_platform.repositories.document import DocumentRepository
 from ai_knowledge_platform.repositories.ingestion_run import (
     IngestionRunRepository,
 )
 from ai_knowledge_platform.repositories.user import UserRepository
+from ai_knowledge_platform.services.ingestion.pipeline import (
+    DEFAULT_PIPELINE_DEFINITION,
+)
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -30,12 +32,25 @@ def create_document(db: Session) -> Document:
     )
 
 
+def create_ingestion_run(
+    repository: IngestionRunRepository,
+    document_id: UUID,
+) -> IngestionRun:
+    """Create an ingestion run using the explicit default pipeline."""
+    return repository.create_run(
+        document_id=document_id,
+        pipeline_version=DEFAULT_PIPELINE_DEFINITION.version,
+        stages=DEFAULT_PIPELINE_DEFINITION.stages,
+    )
+
+
 def test_claim_next_run_skips_locked_run(db: Session) -> None:
     """A worker skips a run locked by another database transaction."""
     document = create_document(db)
 
-    run = IngestionRunRepository(db).create_run(
-        document_id=document.id,
+    run = create_ingestion_run(
+        IngestionRunRepository(db),
+        document.id,
     )
 
     # Commit setup so the independent session can see the run.
@@ -56,6 +71,7 @@ def test_claim_next_run_skips_locked_run(db: Session) -> None:
         claimed_run = repository.claim_next_run(
             worker_id="worker-2",
             lease_duration=timedelta(minutes=2),
+            supported_pipeline_versions=("v1",),
         )
 
         assert claimed_run is None
@@ -69,6 +85,7 @@ def test_claim_next_run_skips_locked_run(db: Session) -> None:
         claimed_run = repository.claim_next_run(
             worker_id="worker-2",
             lease_duration=timedelta(minutes=2),
+            supported_pipeline_versions=("v1",),
         )
 
         assert claimed_run is not None
@@ -85,8 +102,8 @@ def test_workers_claim_different_runs_concurrently(db: Session) -> None:
     document = create_document(db)
     repository = IngestionRunRepository(db)
 
-    first_run = repository.create_run(document_id=document.id)
-    second_run = repository.create_run(document_id=document.id)
+    first_run = create_ingestion_run(repository, document.id)
+    second_run = create_ingestion_run(repository, document.id)
 
     db.commit()
 
@@ -96,11 +113,13 @@ def test_workers_claim_different_runs_concurrently(db: Session) -> None:
         first_claim = repository.claim_next_run(
             worker_id="worker-1",
             lease_duration=timedelta(minutes=2),
+            supported_pipeline_versions=("v1",),
         )
 
         second_claim = worker_repository.claim_next_run(
             worker_id="worker-2",
             lease_duration=timedelta(minutes=2),
+            supported_pipeline_versions=("v1",),
         )
 
         assert first_claim is not None
@@ -125,13 +144,14 @@ def test_expired_lease_reclaimed_with_new_fencing_token(
     document = create_document(db)
     repository = IngestionRunRepository(db)
 
-    run = repository.create_run(document_id=document.id)
+    run = create_ingestion_run(repository, document.id)
     db.commit()
 
     # Worker A claims the run.
     first_claim = repository.claim_next_run(
         worker_id="worker-1",
         lease_duration=timedelta(minutes=2),
+        supported_pipeline_versions=("v1",),
     )
 
     assert first_claim is not None
@@ -150,6 +170,7 @@ def test_expired_lease_reclaimed_with_new_fencing_token(
     second_claim = repository.claim_next_run(
         worker_id="worker-2",
         lease_duration=timedelta(minutes=2),
+        supported_pipeline_versions=("v1",),
     )
 
     assert second_claim is not None
@@ -175,13 +196,14 @@ def test_stale_worker_cannot_complete_or_fail_reclaimed_run(
     document = create_document(db)
     repository = IngestionRunRepository(db)
 
-    run = repository.create_run(document_id=document.id)
+    run = create_ingestion_run(repository, document.id)
     db.commit()
 
     # Worker A claims the run.
     first_claim = repository.claim_next_run(
         worker_id="worker-1",
         lease_duration=timedelta(minutes=2),
+        supported_pipeline_versions=("v1",),
     )
 
     assert first_claim is not None
@@ -199,6 +221,7 @@ def test_stale_worker_cannot_complete_or_fail_reclaimed_run(
     second_claim = repository.claim_next_run(
         worker_id="worker-2",
         lease_duration=timedelta(minutes=2),
+        supported_pipeline_versions=("v1",),
     )
 
     assert second_claim is not None
@@ -210,7 +233,7 @@ def test_stale_worker_cannot_complete_or_fail_reclaimed_run(
         run_id=run.id,
         lease_token=old_token,
         status=IngestionRunStatus.SUCCEEDED,
-        required_stages=tuple(IngestionStage),
+        required_stages=DEFAULT_PIPELINE_DEFINITION.stages,
     )
 
     stale_failure = repository.fail_run(

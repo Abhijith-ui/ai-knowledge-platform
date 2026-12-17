@@ -1,5 +1,3 @@
-
-
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -24,6 +22,7 @@ from ai_knowledge_platform.services.ingestion.orchestrator import (
     RecoveryOutcome,
 )
 from ai_knowledge_platform.services.ingestion.pipeline import (
+    EXTRACTION_PIPELINE_DEFINITION,
     PipelineDefinition,
 )
 from ai_knowledge_platform.services.ingestion.registry import (
@@ -96,11 +95,8 @@ class FakePersistenceHandler:
 
 
 def create_pipeline() -> PipelineDefinition:
-    return PipelineDefinition(
-        version="v1",
-        stages=(IngestionStage.EXTRACTION,),
-        dependencies={},
-    )
+    """Return the registered extraction-only pipeline used by these tests."""
+    return EXTRACTION_PIPELINE_DEFINITION
 
 
 def create_multi_stage_pipeline() -> PipelineDefinition:
@@ -164,7 +160,7 @@ def create_orchestrator(
 
 def create_claim(
     *,
-    pipeline_version: str = "v1",
+    pipeline_version: str = "extraction-v1",
 ) -> RunClaim:
     return RunClaim(
         run_id=uuid4(),
@@ -191,6 +187,7 @@ def configure_process_claim(
     )
 
     return orchestrator, claim, fake_heartbeat
+
 
 def create_session() -> MagicMock:
     """Create a mock session with a working transaction context."""
@@ -228,7 +225,7 @@ def test_orchestrator_rejects_pipeline_version_mismatch() -> None:
 
 def test_orchestrator_rejects_unregistered_pipeline_stage() -> None:
     pipeline = PipelineDefinition(
-        version="v1",
+        version="extraction-v1",
         stages=(
             IngestionStage.EXTRACTION,
             IngestionStage.CHUNKING,
@@ -239,7 +236,7 @@ def test_orchestrator_rejects_unregistered_pipeline_stage() -> None:
     with pytest.raises(ValueError, match="unregistered stages"):
         IngestionOrchestrator(
             session_factory=MagicMock(),
-            pipelines={"v1": pipeline},
+            pipelines={"extraction-v1": pipeline},
             stage_registry=create_registry(),
             retry_policy=StageRetryPolicy(),
             heartbeat_factory=MagicMock(),
@@ -250,7 +247,7 @@ def test_resolve_pipeline_returns_matching_version() -> None:
     orchestrator = create_orchestrator()
     claim = create_claim()
 
-    assert orchestrator._resolve_pipeline(claim).version == "v1"
+    assert orchestrator._resolve_pipeline(claim).version == "extraction-v1"
 
 
 def test_resolve_pipeline_rejects_unsupported_version() -> None:
@@ -563,7 +560,6 @@ def test_recovery_permanent_failure_takes_precedence_over_retry() -> None:
 
     assert recovery_calls[0].kwargs["next_retry_at"] is None
     assert recovery_calls[1].kwargs["next_retry_at"] is not None
-
 
 
 def test_process_claim_succeeds_when_all_stages_succeed() -> None:

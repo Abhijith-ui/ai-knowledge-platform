@@ -1,4 +1,3 @@
-
 from datetime import timedelta
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -21,7 +20,7 @@ from ai_knowledge_platform.services.ingestion.orchestrator import (
     IngestionOrchestrator,
 )
 from ai_knowledge_platform.services.ingestion.pipeline import (
-    PipelineDefinition,
+    EXTRACTION_PIPELINE_DEFINITION,
 )
 from ai_knowledge_platform.services.ingestion.registry import (
     StageRegistration,
@@ -59,12 +58,15 @@ def create_document(db: Session) -> Document:
 def test_orchestrator_recovers_interrupted_stage_with_postgres(
     db: Session,
 ) -> None:
-    # 1. Create a document and ingestion run.
+    # 1. Create a document and ingestion run using the extraction pipeline.
     document = create_document(db)
     run_repository = IngestionRunRepository(db)
+    pipeline = EXTRACTION_PIPELINE_DEFINITION
 
     run = run_repository.create_run(
         document_id=document.id,
+        pipeline_version=pipeline.version,
+        stages=pipeline.stages,
     )
 
     db.commit()
@@ -73,6 +75,7 @@ def test_orchestrator_recovers_interrupted_stage_with_postgres(
     first_claim = run_repository.claim_next_run(
         worker_id="worker-a",
         lease_duration=timedelta(minutes=2),
+        supported_pipeline_versions=("extraction-v1",),
     )
 
     assert first_claim is not None
@@ -99,6 +102,7 @@ def test_orchestrator_recovers_interrupted_stage_with_postgres(
     second_claim = run_repository.claim_next_run(
         worker_id="worker-b",
         lease_duration=timedelta(minutes=2),
+        supported_pipeline_versions=("extraction-v1",),
     )
 
     assert second_claim is not None
@@ -116,13 +120,7 @@ def test_orchestrator_recovers_interrupted_stage_with_postgres(
         config_snapshot={},
     )
 
-    # 5. Build the one-stage pipeline and registry.
-    pipeline = PipelineDefinition(
-        version=claim.pipeline_version,
-        stages=(IngestionStage.EXTRACTION,),
-        dependencies={},
-    )
-
+    # 5. Build the stage registry for the extraction pipeline.
     registry = StageRegistry({
         IngestionStage.EXTRACTION: StageRegistration(
             executor=MagicMock(),
@@ -158,7 +156,8 @@ def test_orchestrator_recovers_interrupted_stage_with_postgres(
     )
 
     assert recovered_stage is not None
-    assert permanent_failure is False
+    assert permanent_failure.permanent_failure is False
+    assert permanent_failure.next_retry_at is not None
     assert recovered_stage.status == IngestionStageStatus.FAILED
     assert recovered_stage.attempt_count == 1
     assert recovered_stage.completed_at is not None

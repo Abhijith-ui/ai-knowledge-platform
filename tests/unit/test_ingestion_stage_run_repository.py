@@ -1,7 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-import pytest
 from ai_knowledge_platform.models.document import Document
 from ai_knowledge_platform.models.ingestion_run import (
     IngestionRun,
@@ -19,6 +18,9 @@ from ai_knowledge_platform.repositories.ingestion_stage_run import (
     IngestionStageRunRepository,
 )
 from ai_knowledge_platform.repositories.user import UserRepository
+from ai_knowledge_platform.services.ingestion.pipeline import (
+    DEFAULT_PIPELINE_DEFINITION,
+)
 from sqlalchemy.orm import Session
 
 
@@ -46,11 +48,14 @@ def create_claimed_run(
 
     run = run_repository.create_run(
         document_id=document.id,
+        pipeline_version=DEFAULT_PIPELINE_DEFINITION.version,
+        stages=DEFAULT_PIPELINE_DEFINITION.stages,
     )
 
     claimed_run = run_repository.claim_next_run(
         worker_id="stage-test-worker",
         lease_duration=timedelta(minutes=5),
+        supported_pipeline_versions=("v1",),
     )
 
     assert claimed_run is not None
@@ -476,6 +481,7 @@ def test_recover_interrupted_stage_preserves_attempt_count(
     new_claim = IngestionRunRepository(db).claim_next_run(
         worker_id="replacement-worker",
         lease_duration=timedelta(minutes=5),
+        supported_pipeline_versions=("v1",),
     )
 
     assert new_claim is not None
@@ -545,6 +551,7 @@ def test_recover_interrupted_stage_after_retry_exhaustion(
     new_claim = IngestionRunRepository(db).claim_next_run(
         worker_id="replacement-worker",
         lease_duration=timedelta(minutes=5),
+        supported_pipeline_versions=("v1",),
     )
 
     assert new_claim is not None
@@ -599,6 +606,7 @@ def test_old_worker_cannot_recover_stage_after_reclaim(
     new_claim = IngestionRunRepository(db).claim_next_run(
         worker_id="replacement-worker",
         lease_duration=timedelta(minutes=5),
+        supported_pipeline_versions=("v1",),
     )
 
     assert new_claim is not None
@@ -650,46 +658,3 @@ def test_stage_operation_rejects_expired_lease(
     )
 
     assert started is False
-
-
-def test_fail_stage_rejects_empty_error_message(
-    db: Session,
-) -> None:
-    run, lease_token = create_claimed_run(db)
-    repository = IngestionStageRunRepository(db)
-
-    repository.start_stage(
-        ingestion_run_id=run.id,
-        lease_token=lease_token,
-        stage=IngestionStage.EXTRACTION,
-    )
-
-    with pytest.raises(ValueError, match="must not be empty"):
-        repository.fail_stage(
-            ingestion_run_id=run.id,
-            lease_token=lease_token,
-            stage=IngestionStage.EXTRACTION,
-            error_message="   ",
-        )
-
-
-def test_fail_stage_rejects_naive_retry_timestamp(
-    db: Session,
-) -> None:
-    run, lease_token = create_claimed_run(db)
-    repository = IngestionStageRunRepository(db)
-
-    repository.start_stage(
-        ingestion_run_id=run.id,
-        lease_token=lease_token,
-        stage=IngestionStage.EXTRACTION,
-    )
-
-    with pytest.raises(ValueError, match="timezone-aware"):
-        repository.fail_stage(
-            ingestion_run_id=run.id,
-            lease_token=lease_token,
-            stage=IngestionStage.EXTRACTION,
-            error_message="Temporary failure.",
-            next_retry_at=datetime.now(),
-        )

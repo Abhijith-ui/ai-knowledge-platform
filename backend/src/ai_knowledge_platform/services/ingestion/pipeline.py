@@ -1,3 +1,4 @@
+
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping
@@ -29,6 +30,9 @@ class PipelineDefinition:
 
         if not stages:
             raise ValueError("A pipeline must contain at least one stage.")
+
+        if any(not isinstance(stage, IngestionStage) for stage in stages):
+            raise TypeError("Pipeline stages must be valid IngestionStage values.")
 
         if len(stages) != len(set(stages)):
             raise ValueError("Pipeline stages must be unique.")
@@ -96,6 +100,8 @@ class PipelineDefinition:
         return tuple(ordered)
 
 
+# Full ingestion pipeline.
+# Preserve this definition for existing v1 runs.
 DEFAULT_PIPELINE_DEFINITION = PipelineDefinition(
     version="v1",
     stages=(
@@ -119,4 +125,15 @@ DEFAULT_PIPELINE_DEFINITION = PipelineDefinition(
             IngestionStage.EMBEDDING,
         }),
     },
+)
+
+
+# Development pipeline containing only the currently implemented
+# extraction stage.
+EXTRACTION_PIPELINE_DEFINITION = PipelineDefinition(
+    version="extraction-v1",
+    stages=(
+        IngestionStage.EXTRACTION,
+    ),
+    dependencies={},
 )

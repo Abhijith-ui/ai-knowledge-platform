@@ -1,5 +1,5 @@
-
 """Database operations for versioned document ingestion runs."""
+
 from collections.abc import Collection
 from datetime import datetime, timedelta
 from typing import cast
@@ -49,11 +49,12 @@ class IngestionRunRepository:
         self,
         *,
         document_id: UUID,
+        pipeline_version: str,
+        stages: Collection[IngestionStage],
         trigger_type: str = "upload",
-        pipeline_version: str = "v1",
         config_snapshot: dict | None = None,
     ) -> IngestionRun:
-        """Create an ingestion run and initialize all ingestion stages."""
+        """Create an ingestion run with the stages defined by its pipeline."""
 
         if not trigger_type.strip():
             raise ValueError("trigger_type must not be empty.")
@@ -70,6 +71,17 @@ class IngestionRunRepository:
         if len(pipeline_version) > 64:
             raise ValueError("pipeline_version must not exceed 64 characters.")
 
+        if not stages:
+            raise ValueError("stages must not be empty.")
+
+        stages = tuple(stages)
+
+        if any(not isinstance(stage, IngestionStage) for stage in stages):
+            raise ValueError("stages must contain valid IngestionStage values.")
+
+        if len(set(stages)) != len(stages):
+            raise ValueError("stages must not contain duplicates.")
+
         if config_snapshot is not None:
             if _RESERVED_CONFIG_KEYS.intersection(config_snapshot):
                 raise ValueError(
@@ -78,7 +90,9 @@ class IngestionRunRepository:
 
         # Serialize run-number allocation for this document.
         document = self.db.scalar(
-            select(Document).where(Document.id == document_id).with_for_update()
+            select(Document)
+            .where(Document.id == document_id)
+            .with_for_update()
         )
 
         if document is None:
@@ -102,13 +116,14 @@ class IngestionRunRepository:
         self.db.add(run)
         self.db.flush()
 
+        # Initialize only the stages belonging to this pipeline.
         stage_runs = [
             IngestionStageRun(
                 ingestion_run_id=run.id,
                 stage=stage,
                 status=IngestionStageStatus.PENDING,
             )
-            for stage in IngestionStage
+            for stage in stages
         ]
 
         self.db.add_all(stage_runs)
@@ -121,13 +136,17 @@ class IngestionRunRepository:
         *,
         worker_id: str,
         lease_duration: timedelta,
+        supported_pipeline_versions: Collection[str],
     ) -> IngestionRun | None:
         """
-        Atomically claim the oldest eligible ingestion run.
+        Atomically claim the oldest eligible run supported by this worker.
 
         A run is eligible when it is queued or its previous worker
         lease has expired. Reclaiming an expired run assigns a new
         fencing token.
+
+        Pipeline versions unsupported by this worker are excluded
+        before candidate selection and row locking.
         """
 
         normalized_worker_id = worker_id.strip()
@@ -140,6 +159,26 @@ class IngestionRunRepository:
 
         if lease_duration.total_seconds() <= 0:
             raise ValueError("lease_duration must be positive.")
+
+        if (
+            isinstance(supported_pipeline_versions, str)
+            or not supported_pipeline_versions
+        ):
+            raise ValueError(
+                "supported_pipeline_versions must be a non-empty collection."
+            )
+
+        if any(
+            not isinstance(version, str)
+            or not version.strip()
+            or len(version) > 64
+            for version in supported_pipeline_versions
+        ):
+            raise ValueError(
+                "supported_pipeline_versions must contain valid pipeline versions."
+            )
+
+        supported_versions = tuple(supported_pipeline_versions)
 
         # Use database time to identify eligible candidates.
         candidate_time = self._database_now()
@@ -158,7 +197,10 @@ class IngestionRunRepository:
 
         statement = (
             select(IngestionRun)
-            .where(eligible_run)
+            .where(
+                eligible_run,
+                IngestionRun.pipeline_version.in_(supported_versions),
+            )
             .order_by(IngestionRun.created_at, IngestionRun.id)
             .limit(1)
             .with_for_update(skip_locked=True)
@@ -227,7 +269,9 @@ class IngestionRunRepository:
 
         # Acquire the run lock before reading the database clock.
         run = self.db.scalar(
-            select(IngestionRun).where(IngestionRun.id == run_id).with_for_update()
+            select(IngestionRun)
+            .where(IngestionRun.id == run_id)
+            .with_for_update()
         )
 
         if run is None:
@@ -253,7 +297,6 @@ class IngestionRunRepository:
 
         return True
 
-
     def complete_run(
         self,
         *,
@@ -264,6 +307,9 @@ class IngestionRunRepository:
     ) -> bool:
         """
         Complete an ingestion run after every required stage succeeds.
+
+        The actual stage records must exactly match the required pipeline
+        stages, and every stage must have SUCCEEDED status.
 
         PARTIAL completion is intentionally unsupported until an explicit
         degraded-ingestion policy is implemented.
@@ -285,6 +331,7 @@ class IngestionRunRepository:
         if len(set(required_stages)) != len(required_stages):
             raise ValueError("required_stages must not contain duplicates.")
 
+        # Verify that the caller still owns a valid, unexpired lease.
         run = self._get_owned_run(
             run_id=run_id,
             lease_token=lease_token,
@@ -293,38 +340,40 @@ class IngestionRunRepository:
         if run is None:
             return False
 
-        # Count stage records belonging to this pipeline.
-        total_count = self.db.scalar(
-            select(func.count())
-            .select_from(IngestionStageRun)
-            .where(
+        # Retrieve every stage record associated with this ingestion run.
+        stage_records = self.db.execute(
+            select(
+                IngestionStageRun.stage,
+                IngestionStageRun.status,
+            ).where(
                 IngestionStageRun.ingestion_run_id == run_id,
-                IngestionStageRun.stage.in_(required_stages),
             )
-        )
+        ).all()
 
-        # Count successfully completed required stages.
-        succeeded_count = self.db.scalar(
-            select(func.count())
-            .select_from(IngestionStageRun)
-            .where(
-                IngestionStageRun.ingestion_run_id == run_id,
-                IngestionStageRun.stage.in_(required_stages),
-                IngestionStageRun.status == IngestionStageStatus.SUCCEEDED,
+        # Enforce exact equality between actual and expected pipeline stages.
+        actual_stages = {
+            stage
+            for stage, _ in stage_records
+        }
+        expected_stages = set(required_stages)
+
+        if actual_stages != expected_stages:
+            raise ValueError(
+                "Cannot complete an ingestion run because its stage set "
+                "does not exactly match all required stages."
             )
-        )
 
-        required_stage_count = len(required_stages)
-
-        if (
-            total_count != required_stage_count
-            or succeeded_count != required_stage_count
+        # Every stage must have completed successfully.
+        if any(
+            stage_status != IngestionStageStatus.SUCCEEDED
+            for _, stage_status in stage_records
         ):
             raise ValueError(
                 "Cannot complete an ingestion run until all required "
                 "stages have succeeded."
             )
 
+        # All validations passed. Complete the run.
         now = self._database_now()
 
         run.status = IngestionRunStatus.SUCCEEDED
@@ -334,6 +383,7 @@ class IngestionRunRepository:
         run.heartbeat_at = None
         run.worker_id = None
 
+        # Synchronize the document only if this is its active run.
         self._synchronize_document_status(
             run=run,
             status=DocumentStatus.READY,
@@ -342,7 +392,6 @@ class IngestionRunRepository:
         self.db.flush()
 
         return True
-
 
     def fail_run(
         self,
@@ -397,7 +446,9 @@ class IngestionRunRepository:
 
         # Acquire the run lock before reading the database clock.
         run = self.db.scalar(
-            select(IngestionRun).where(IngestionRun.id == run_id).with_for_update()
+            select(IngestionRun)
+            .where(IngestionRun.id == run_id)
+            .with_for_update()
         )
 
         if run is None:
@@ -443,7 +494,9 @@ class IngestionRunRepository:
         """Lock and retrieve a run only when the lease is still valid."""
 
         run = self.db.scalar(
-            select(IngestionRun).where(IngestionRun.id == run_id).with_for_update()
+            select(IngestionRun)
+            .where(IngestionRun.id == run_id)
+            .with_for_update()
         )
 
         if run is None:

@@ -1,3 +1,4 @@
+from typing import cast
 from uuid import UUID
 
 import pytest
@@ -11,6 +12,9 @@ from ai_knowledge_platform.repositories.ingestion_run import (
     IngestionRunRepository,
 )
 from ai_knowledge_platform.repositories.user import UserRepository
+from ai_knowledge_platform.services.ingestion.pipeline import (
+    DEFAULT_PIPELINE_DEFINITION,
+)
 from sqlalchemy.orm import Session
 
 
@@ -28,11 +32,15 @@ def create_ingestion_run(db: Session) -> UUID:
         storage_key=f"users/{user.id}/documents/test.pdf",
     )
 
+    pipeline = DEFAULT_PIPELINE_DEFINITION
+
     run = IngestionRunRepository(db).create_run(
         document_id=document.id,
+        pipeline_version=pipeline.version,
+        stages=pipeline.stages,
     )
 
-    return run.id
+    return cast(UUID, run.id)
 
 
 def test_create_document_content(db: Session) -> None:

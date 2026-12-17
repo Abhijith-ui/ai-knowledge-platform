@@ -39,6 +39,9 @@ from ai_knowledge_platform.services.ingestion.exceptions import (
 from ai_knowledge_platform.services.ingestion.persistence.extraction import (
     ExtractionPersistenceHandler,
 )
+from ai_knowledge_platform.services.ingestion.pipeline import (
+    EXTRACTION_PIPELINE_DEFINITION,
+)
 from ai_knowledge_platform.services.ingestion.results import StageResult
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -61,11 +64,18 @@ def create_running_extraction(
     )
 
     run_repository = IngestionRunRepository(db)
-    run = run_repository.create_run(document_id=document.id)
+    pipeline = EXTRACTION_PIPELINE_DEFINITION
+
+    run = run_repository.create_run(
+        document_id=document.id,
+        pipeline_version=pipeline.version,
+        stages=pipeline.stages,
+    )
 
     claimed_run = run_repository.claim_next_run(
         worker_id="extraction-persistence-test",
         lease_duration=timedelta(minutes=5),
+        supported_pipeline_versions=("extraction-v1",),
     )
 
     assert claimed_run is not None
@@ -203,7 +213,8 @@ def test_persist_pdf_extraction_saves_page_boundaries(
     assert len(content.pages) == 2
 
     assert [
-        (page.page_number, page.start_char, page.end_char) for page in content.pages
+        (page.page_number, page.start_char, page.end_char)
+        for page in content.pages
     ] == [
         (1, 0, 11),
         (2, 12, 24),
@@ -290,13 +301,18 @@ def test_persist_rejects_non_running_stage(db: Session) -> None:
         storage_key=f"users/{user.id}/documents/{uuid4()}",
     )
 
+    pipeline = EXTRACTION_PIPELINE_DEFINITION
+
     run = IngestionRunRepository(db).create_run(
         document_id=document.id,
+        pipeline_version=pipeline.version,
+        stages=pipeline.stages,
     )
 
     claimed_run = IngestionRunRepository(db).claim_next_run(
         worker_id="pending-stage-test",
         lease_duration=timedelta(minutes=5),
+        supported_pipeline_versions=("extraction-v1",),
     )
 
     assert claimed_run is not None

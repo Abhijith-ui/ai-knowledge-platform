@@ -12,6 +12,9 @@ from ai_knowledge_platform.repositories.document import DocumentRepository
 from ai_knowledge_platform.repositories.ingestion_run import (
     IngestionRunRepository,
 )
+from ai_knowledge_platform.services.ingestion.pipeline import (
+    EXTRACTION_PIPELINE_DEFINITION,
+)
 from ai_knowledge_platform.storage.base import FileStorage
 from ai_knowledge_platform.storage.local import LocalFileStorage
 
@@ -177,10 +180,14 @@ class DocumentService:
                 storage_key=storage_key,
             )
 
-            # Create the initial ingestion run and its five pending stages.
+            # Create the initial ingestion run using the extraction pipeline.
+            pipeline = EXTRACTION_PIPELINE_DEFINITION
+
             ingestion_run = self.ingestion_repository.create_run(
                 document_id=document.id,
                 trigger_type="upload",
+                pipeline_version=pipeline.version,
+                stages=pipeline.stages,
             )
 
             # Establish the active ingestion version for this document.
